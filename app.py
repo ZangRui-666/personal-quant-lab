@@ -15,15 +15,18 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Subtle clean styling matching the forest-green portfolio report
+# Theme-aware card styling (works cleanly in both Dark Mode and Light Mode)
 st.markdown(
     """
     <style>
-    .stMetric {
-        background-color: #f8faf8;
-        border: 1px solid #dde6e0;
+    div[data-testid="stMetric"] {
+        background-color: rgba(128, 128, 128, 0.08);
+        border: 1px solid rgba(128, 128, 128, 0.25);
         border-radius: 10px;
-        padding: 10px 14px;
+        padding: 12px 14px;
+    }
+    div[data-testid="stMetric"] label[data-testid="stMetricLabel"] {
+        opacity: 0.85;
     }
     .stTabs [data-baseweb="tab-list"] {
         gap: 10px;
