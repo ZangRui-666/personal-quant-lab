@@ -252,6 +252,9 @@ with tab1:
         ("100% 红利低波100全收益", res_div.daily, "#A67C52", 1.4, "dot"),
         ("100% 沪深300全收益", res_300.daily, "#B85450", 1.5, "dash"),
     ]
+    # Rank legend and unified hover tooltip descending by final NAV
+    series_plot.sort(key=lambda item: float(item[1]["nav"].iloc[-1]), reverse=True)
+
     for label, d_df, color, width, dash in series_plot:
         norm_nav = d_df["nav"] / cfg.init_capital
         fig.add_trace(
@@ -260,7 +263,7 @@ with tab1:
                 y=norm_nav,
                 name=label,
                 line=dict(color=color, width=width, dash=dash),
-                hovertemplate="%{x|%Y-%m-%d}<br>净值: %{y:.4f}<extra>" + label + "</extra>",
+                hovertemplate="<b>%{y:.4f}</b><extra>" + label + "</extra>",
             ),
             row=1,
             col=1,
@@ -272,7 +275,7 @@ with tab1:
                 name=label,
                 showlegend=False,
                 line=dict(color=color, width=max(1.2, width * 0.75), dash=dash),
-                hovertemplate="%{x|%Y-%m-%d}<br>回撤: %{y:.2f}%<extra>" + label + "</extra>",
+                hovertemplate="<b>%{y:.2f}%</b><extra>" + label + "</extra>",
             ),
             row=2,
             col=1,
@@ -291,10 +294,11 @@ with tab1:
     fig.update_layout(
         height=640,
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0, traceorder="normal"),
         margin=dict(l=20, r=20, t=55, b=20),
         template="plotly_white",
     )
+    fig.update_xaxes(hoverformat="%Y-%m-%d")
     fig.update_yaxes(title_text="净值倍数", row=1, col=1)
     fig.update_yaxes(title_text="回撤 (%)", row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
@@ -441,7 +445,7 @@ with tab3:
             "调仓次数": mt["trade_count"],
             f"≤{dd_limit}%回撤": "✅" if abs(mt["max_dd"]) * 100 <= dd_limit else "❌",
         })
-    comp_df = pd.DataFrame(comp_rows)
+    comp_df = pd.DataFrame(comp_rows).sort_values("年化收益(%)", ascending=False).reset_index(drop=True)
 
     fig_sc = go.Figure()
     for _, row in comp_df.iterrows():
