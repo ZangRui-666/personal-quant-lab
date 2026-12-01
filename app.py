@@ -1,15 +1,23 @@
 import copy
+import math
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from engine.analytics import (
+    compute_correlation_matrix,
+    compute_crisis_replay,
+    run_robustness_grid,
+)
 from engine.backtest import StrategyConfig, compute_target_300, run_backtest
 from engine.data_loader import load_market_dataset, refresh_market_data
+from engine.fundamental import CORE_15_WATCHLIST, fetch_stock_financial_summary
 from engine.presets import PRESETS
+from engine.report_export import build_standalone_html_report
 
 st.set_page_config(
-    page_title="个人量化策略平台 · 红利低波 & 沪深300",
+    page_title="个人量化策略平台 · 红利低波 & 全天候多资产",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -53,7 +61,6 @@ if "pinned_configs" not in st.session_state:
 # ==============================================================================
 st.sidebar.title("🎛️ 策略参数工作台")
 
-# 1. Data universe & refresh
 source_map = {
     "13.3年全天候多资产 · 红利+300+黄金+国债+纳指 (2013–2026)": "ALL_WEATHER_13Y",
     "21年全周期 · 红利低波100全收益 (H20955+H00300, 2006–2026)": "H20955_21Y",
@@ -79,7 +86,6 @@ if len(df_slice) < 5:
 
 st.sidebar.divider()
 
-# 2. Load Preset
 preset_name = st.sidebar.selectbox("快速载入预设策略", list(PRESETS.keys()), index=0)
 base_cfg = PRESETS[preset_name]
 
@@ -88,8 +94,7 @@ custom_name = st.sidebar.text_input("当前策略命名", value=f"自定义 · {
 init_capital = st.sidebar.number_input("初始本金 (元)", min_value=100_000, max_value=50_000_000, value=1_000_000, step=100_000)
 div_target = st.sidebar.slider("红利核心目标权重 (%)", 0, 100, int(round(base_cfg.div_target * 100)), 5) / 100.0
 
-mode_options = {"估值+回撤双引擎动态": "dynamic", "固定权重再平衡": "fixed", "买入持有(不调仓)": "buy_hold"}
-rev_mode = {v: k for k, v in mode_options.items()}
+mode_options = {"固定权重再平衡": "fixed", "估值+回撤双引擎动态": "dynamic", "买入持有(不调仓)": "buy_hold"}
 csi_mode_label = st.sidebar.radio(
     "沪深300 (510300) 策略模式",
     list(mode_options.keys()),
@@ -105,7 +110,6 @@ if csi300_mode == "dynamic":
     csi300_mid_cheap = c1.slider("偏低估加仓 (%)", 0, 60, int(round(base_cfg.csi300_mid_cheap * 100)), 5) / 100.0
     csi300_max = c2.slider("深度低估上限 (%)", 0, 70, int(round(base_cfg.csi300_max * 100)), 5) / 100.0
 
-    # Ensure monotonic bounds
     csi300_base = max(csi300_base, csi300_min)
     csi300_mid_cheap = max(csi300_mid_cheap, csi300_base)
     csi300_max = max(csi300_max, csi300_mid_cheap)
@@ -125,17 +129,19 @@ else:
     dd60_cheap, dd60_deep = -0.12, -0.18
     use_10y_pe = False
 
-st.sidebar.subheader("2.5 全天候低相关性稳定器 (2013年起有数据)")
+st.sidebar.subheader("2.5 全天候低相关性稳定器 (2013年起)")
 s_c1, s_c2 = st.sidebar.columns(2)
 gold_target = s_c1.slider("黄金ETF 518880 (%)", 0, 40, int(round(base_cfg.gold_target * 100)), 5) / 100.0
 bond_target = s_c2.slider("国债ETF 511010 (%)", 0, 50, int(round(base_cfg.bond_target * 100)), 5) / 100.0
 ndq_target = st.sidebar.slider("纳指100ETF 513100 (%)", 0, 40, int(round(base_cfg.ndq_target * 100)), 5) / 100.0
 
-st.sidebar.subheader("3. 风控与交易成本")
+st.sidebar.subheader("3. 定投现金流、风控与成本")
+monthly_contrib = st.sidebar.number_input("每月工资/定投新增现金 (元)", min_value=0, max_value=200_000, value=0, step=5_000)
+cashflow_only = st.sidebar.checkbox("仅用新增资金补低配（只买不卖，降税费）", value=False)
 cash_floor = st.sidebar.slider("现金安全垫硬底线 (%)", 0, 50, int(round(base_cfg.cash_floor * 100)), 5) / 100.0
 cash_yield = st.sidebar.slider("现金/货币ETF年化收益 (%)", 0.0, 4.0, 1.8, 0.1) / 100.0
 rebal_map = {"季度再平衡": "quarterly", "月度再平衡": "monthly", "仅阈值触发": "band_only"}
-rebal_freq = rebal_map[st.sidebar.selectbox("红利核心再平衡周期", list(rebal_map.keys()), index=0)]
+rebal_freq = rebal_map[st.sidebar.selectbox("再平衡周期", list(rebal_map.keys()), index=0)]
 rebal_band = st.sidebar.slider("权重偏离触发阈值 (±%)", 2, 15, 5, 1) / 100.0
 include_stamp = st.sidebar.checkbox("红利核心卖出计入 0.05% 印花税（模拟个股）", value=False)
 dd_limit = st.sidebar.slider("你的最大回撤容忍红线 (%)", 5, 40, 20, 1)
@@ -164,6 +170,8 @@ cfg = StrategyConfig(
     gold_target=gold_target,
     bond_target=bond_target,
     ndq_target=ndq_target,
+    monthly_contribution=float(monthly_contrib),
+    cashflow_only_rebal=cashflow_only,
 )
 
 col_pin1, col_pin2 = st.sidebar.columns(2)
@@ -191,25 +199,18 @@ if st.sidebar.button("🔄 联网更新最新行情 (AKShare)", use_container_wi
 # ==============================================================================
 res_cur = run_backtest(df_slice, cfg)
 
-bench_300_cfg = copy.deepcopy(PRESETS["纯沪深300 (100%买入持有)"])
-bench_300_cfg.init_capital = cfg.init_capital
-bench_300_cfg.cash_annual_yield = cfg.cash_annual_yield
-res_300 = run_backtest(df_slice, bench_300_cfg)
+def run_bench(preset_key: str):
+    c = copy.deepcopy(PRESETS[preset_key])
+    c.init_capital = cfg.init_capital
+    c.cash_annual_yield = cfg.cash_annual_yield
+    c.monthly_contribution = cfg.monthly_contribution
+    return run_backtest(df_slice, c)
 
-bench_div_cfg = copy.deepcopy(PRESETS["纯红利低波100 (100%买入持有)"])
-bench_div_cfg.init_capital = cfg.init_capital
-bench_div_cfg.cash_annual_yield = cfg.cash_annual_yield
-res_div = run_backtest(df_slice, bench_div_cfg)
-
-bench_orig_cfg = copy.deepcopy(PRESETS["原HTML方案 · 85%红利 + 15%现金"])
-bench_orig_cfg.init_capital = cfg.init_capital
-bench_orig_cfg.cash_annual_yield = cfg.cash_annual_yield
-res_orig = run_backtest(df_slice, bench_orig_cfg)
-
-bench_stat_cfg = copy.deepcopy(PRESETS["静态基准 · 50%红利 + 20%沪深300 + 30%现金"])
-bench_stat_cfg.init_capital = cfg.init_capital
-bench_stat_cfg.cash_annual_yield = cfg.cash_annual_yield
-res_stat = run_backtest(df_slice, bench_stat_cfg)
+res_300 = run_bench("纯沪深300 (100%买入持有)")
+res_div = run_bench("纯红利低波100 (100%买入持有)")
+res_orig = run_bench("原HTML方案 · 85%红利 + 15%现金")
+res_stat = run_bench("静态基准 · 50%红利 + 20%沪深300 + 30%现金")
+crisis_df = compute_crisis_replay(res_cur, res_300, res_div)
 
 # ==============================================================================
 # MAIN HEADER & TABS
@@ -220,15 +221,16 @@ st.caption(
     f"（共 {len(df_slice)} 个交易日） · 数据口径：{source_label} · 无未来函数滚动PE分位"
 )
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📈 策略净值与回撤分析",
-    "🗓️ 年度/月度收益与交易流水",
-    "🔬 多方案对比沙盒",
-    "🧭 今日实盘信号与调仓计算器",
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📈 净值与回撤分析",
+    "🗓️ 年度/月度与流水",
+    "🔬 对比沙盒、相关性与鲁棒性",
+    "🧭 实盘信号与整手调仓",
+    "🔍 个股财报排雷与体检",
 ])
 
 # ------------------------------------------------------------------------------
-# TAB 1: EQUITY CURVE, DRAWDOWN & DYNAMIC ALLOCATION
+# TAB 1: EQUITY CURVE, DRAWDOWN, DYNAMIC ALLOCATION & HTML REPORT EXPORT
 # ------------------------------------------------------------------------------
 with tab1:
     m = res_cur.metrics
@@ -236,7 +238,11 @@ with tab1:
     dd_pass = abs(m["max_dd"]) * 100 <= dd_limit
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("累计总收益", f"{m['total_return']*100:+.2f}%", f"期末 ¥{m['end_nav']:,.0f}")
+    k1.metric(
+        "累计收益 (时间加权)",
+        f"{m['total_return']*100:+.2f}%",
+        f"期末 ¥{m['end_nav']:,.0f} (净赚 ¥{m['net_profit']:+,.0f})",
+    )
     k2.metric("年化收益 (CAGR)", f"{m['cagr']*100:+.2f}%", f"相对50/20静态 {(m['cagr']-m_stat['cagr'])*100:+.2f}%")
     k3.metric(
         "最大回撤",
@@ -248,14 +254,13 @@ with tab1:
     k5.metric("收益回撤比 (Calmar)", f"{m['calmar']:.2f}", f"正收益年份 {m['win_years']}/{m['total_years']}")
     k6.metric("调仓次数 / 费用", f"{m['trade_count']} 次", f"总费 ¥{m['total_fees']:,.0f} · 年换手 {m['annual_turnover']*100:.1f}%")
 
-    # Interactive Equity + Drawdown Chart
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.06,
         row_heights=[0.68, 0.32],
-        subplot_titles=("累计净值曲线（初始资金归一化 = 1.00）", "动态水下回撤曲线 (%)"),
+        subplot_titles=("累计单位净值曲线（起始 = 1.00，不受月定投入金干扰）", "动态水下回撤曲线 (%)"),
     )
 
     series_plot = [
@@ -265,15 +270,13 @@ with tab1:
         ("100% 红利低波100全收益", res_div.daily, "#A67C52", 1.4, "dot"),
         ("100% 沪深300全收益", res_300.daily, "#B85450", 1.5, "dash"),
     ]
-    # Rank legend and unified hover tooltip descending by final NAV
-    series_plot.sort(key=lambda item: float(item[1]["nav"].iloc[-1]), reverse=True)
+    series_plot.sort(key=lambda item: float(item[1]["unit_nav"].iloc[-1]), reverse=True)
 
     for label, d_df, color, width, dash in series_plot:
-        norm_nav = d_df["nav"] / cfg.init_capital
         fig.add_trace(
             go.Scatter(
                 x=d_df["date"],
-                y=norm_nav,
+                y=d_df["unit_nav"],
                 name=label,
                 line=dict(color=color, width=width, dash=dash),
                 hovertemplate="<b>%{y:.4f}</b><extra>" + label + "</extra>",
@@ -305,19 +308,26 @@ with tab1:
         col=1,
     )
     fig.update_layout(
-        height=640,
+        height=620,
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0, traceorder="normal"),
         margin=dict(l=20, r=20, t=55, b=20),
-        template="plotly_white",
     )
     fig.update_xaxes(hoverformat="%Y-%m-%d")
-    fig.update_yaxes(title_text="净值倍数", row=1, col=1)
+    fig.update_yaxes(title_text="单位净值", row=1, col=1)
     fig.update_yaxes(title_text="回撤 (%)", row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
 
-    # Dynamic Asset Allocation + PE Percentile Chart
-    st.subheader("📊 动态仓位演变与估值信号追踪")
+    # 1-Click Portable HTML Export
+    html_report = build_standalone_html_report(res_cur, fig, crisis_df, source_label)
+    st.download_button(
+        "📥 导出当前策略独立 HTML 回测报告（可存 Google Drive / 手机查看）",
+        data=html_report.encode("utf-8"),
+        file_name=f"quant_report_{df_slice['date'].iloc[-1].strftime('%Y%m%d')}.html",
+        mime="text/html",
+    )
+
+    st.subheader("📊 动态仓位演变与无未来函数 PE 历史分位追踪")
     fig_alloc = make_subplots(specs=[[{"secondary_y": True}]])
     d_cur = res_cur.daily
     fig_alloc.add_trace(
@@ -327,13 +337,14 @@ with tab1:
         ),
         secondary_y=False,
     )
-    fig_alloc.add_trace(
-        go.Scatter(
-            x=d_cur["date"], y=d_cur["w_300"] * 100, name="沪深300 (%)",
-            stackgroup="one", fillcolor="rgba(79, 129, 189, 0.72)", line=dict(width=0.5, color="#3B6EA5"),
-        ),
-        secondary_y=False,
-    )
+    if d_cur["w_300"].max() > 0.001:
+        fig_alloc.add_trace(
+            go.Scatter(
+                x=d_cur["date"], y=d_cur["w_300"] * 100, name="沪深300 (%)",
+                stackgroup="one", fillcolor="rgba(79, 129, 189, 0.72)", line=dict(width=0.5, color="#3B6EA5"),
+            ),
+            secondary_y=False,
+        )
     if d_cur["w_ndq"].max() > 0.001:
         fig_alloc.add_trace(
             go.Scatter(
@@ -367,8 +378,8 @@ with tab1:
     )
     fig_alloc.add_trace(
         go.Scatter(
-            x=d_cur["date"], y=d_cur["pe_pct"] * 100, name="沪深300 PE分位点 (右轴%)",
-            line=dict(color="#C0504D", width=1.8, dash="dot"),
+            x=d_cur["date"], y=d_cur["pe_pct"] * 100, name="沪深300 无未来函数PE分位 (右轴%)",
+            line=dict(color="#E05A47", width=1.8, dash="dot"),
         ),
         secondary_y=True,
     )
@@ -377,8 +388,8 @@ with tab1:
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         margin=dict(l=20, r=20, t=35, b=20),
-        template="plotly_white",
     )
+    fig_alloc.update_xaxes(hoverformat="%Y-%m-%d")
     fig_alloc.update_yaxes(title_text="资产占比 (%)", range=[0, 100], secondary_y=False)
     fig_alloc.update_yaxes(title_text="PE 历史分位 (%)", range=[0, 100], secondary_y=True)
     st.plotly_chart(fig_alloc, use_container_width=True)
@@ -412,7 +423,6 @@ with tab2:
         height=390,
         yaxis_title="年度收益率 (%)",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        template="plotly_white",
         margin=dict(l=20, r=20, t=40, b=20),
     )
     st.plotly_chart(fig_yr, use_container_width=True)
@@ -432,7 +442,7 @@ with tab2:
             hovertemplate="年份: %{y}<br>月份: %{x}<br>收益: %{z:+.2f}%<extra></extra>",
         )
     )
-    fig_hm.update_layout(height=340, margin=dict(l=20, r=20, t=20, b=20), template="plotly_white")
+    fig_hm.update_layout(height=360, margin=dict(l=20, r=20, t=20, b=20))
     st.plotly_chart(fig_hm, use_container_width=True)
 
     st.subheader(f"完整调仓交易流水（共 {len(res_cur.trades)} 笔记录）")
@@ -449,25 +459,24 @@ with tab2:
         st.download_button("⬇️ 导出交易流水 CSV", data=csv_bytes, file_name="backtest_trades.csv", mime="text/csv")
 
 # ------------------------------------------------------------------------------
-# TAB 3: MULTI-STRATEGY COMPARISON LAB
+# TAB 3: MULTI-STRATEGY LAB, CORRELATION MATRIX, CRISIS REPLAY & ROBUSTNESS
 # ------------------------------------------------------------------------------
 with tab3:
-    st.subheader("多方案风险收益对比矩阵（内置预设 + 你固定的自定义策略）")
+    st.subheader("1. 多方案风险收益对比矩阵（按年化收益降序排列）")
     all_cfgs: dict[str, StrategyConfig] = {}
     for pname, pcfg in PRESETS.items():
         c_copy = copy.deepcopy(pcfg)
         c_copy.init_capital = cfg.init_capital
         c_copy.cash_annual_yield = cfg.cash_annual_yield
+        c_copy.monthly_contribution = cfg.monthly_contribution
         all_cfgs[pname] = c_copy
     all_cfgs[f"★ 当前滑块 · {cfg.name}"] = cfg
     for pin_name, pin_cfg in st.session_state["pinned_configs"].items():
         all_cfgs[f"📌 {pin_name}"] = pin_cfg
 
     comp_rows = []
-    comp_results = {}
     for label, c_obj in all_cfgs.items():
         r_obj = run_backtest(df_slice, c_obj)
-        comp_results[label] = r_obj
         mt = r_obj.metrics
         comp_rows.append({
             "策略名称": label,
@@ -477,8 +486,6 @@ with tab3:
             "年化波动(%)": mt["volatility"] * 100,
             "夏普比率": mt["sharpe"],
             "卡玛比率": mt["calmar"],
-            "平均300占比(%)": mt["avg_w_300"] * 100,
-            "平均现金(%)": mt["avg_w_cash"] * 100,
             "调仓次数": mt["trade_count"],
             f"≤{dd_limit}%回撤": "✅" if abs(mt["max_dd"]) * 100 <= dd_limit else "❌",
         })
@@ -495,15 +502,10 @@ with tab3:
                 name=row["策略名称"],
                 text=[row["策略名称"].split("·")[0][:12]],
                 textposition="top center",
-                marker=dict(
-                    size=18 if is_star else 13,
-                    symbol="star" if row["策略名称"].startswith("★") else "circle",
-                ),
+                marker=dict(size=18 if is_star else 13, symbol="star" if row["策略名称"].startswith("★") else "circle"),
                 hovertemplate=(
-                    f"<b>{row['策略名称']}</b><br>"
-                    f"年化收益: {row['年化收益(%)']:.2f}%<br>"
-                    f"最大回撤: {row['最大回撤(%)']:.2f}%<br>"
-                    f"夏普比率: {row['夏普比率']:.2f}<extra></extra>"
+                    f"<b>{row['策略名称']}</b><br>年化: {row['年化收益(%)']:.2f}%<br>"
+                    f"最大回撤: {row['最大回撤(%)']:.2f}%<br>夏普: {row['夏普比率']:.2f}<extra></extra>"
                 ),
             )
         )
@@ -512,75 +514,197 @@ with tab3:
         title="风险–收益散点图（越靠左上角越稳健高效）",
         xaxis_title="最大回撤绝对值 (%)",
         yaxis_title="年化收益率 (%)",
-        height=420,
-        template="plotly_white",
+        height=390,
         showlegend=False,
     )
     st.plotly_chart(fig_sc, use_container_width=True)
 
     fmt_df = comp_df.copy()
-    for col in ["累计收益", "年化收益(%)", "最大回撤(%)", "年化波动(%)", "平均300占比(%)", "平均现金(%)"]:
+    for col in ["累计收益", "年化收益(%)", "最大回撤(%)", "年化波动(%)"]:
         fmt_df[col] = fmt_df[col].map(lambda x: f"{x:+.2f}%" if "收益" in col or "回撤" in col else f"{x:.2f}%")
     fmt_df["夏普比率"] = fmt_df["夏普比率"].map(lambda x: f"{x:.2f}")
     fmt_df["卡玛比率"] = fmt_df["卡玛比率"].map(lambda x: f"{x:.2f}")
     st.dataframe(fmt_df, use_container_width=True, hide_index=True)
 
+    st.divider()
+    col_corr, col_crisis = st.columns([1.0, 1.35])
+    with col_corr:
+        st.subheader("2. 多资产相关性热力图")
+        corr = compute_correlation_matrix(df_slice)
+        fig_corr = go.Figure(
+            data=go.Heatmap(
+                z=corr.values,
+                x=corr.columns,
+                y=corr.index,
+                zmin=-1,
+                zmax=1,
+                colorscale=[[0.0, "#3B6EA5"], [0.5, "#F9F8F1"], [1.0, "#B85450"]],
+                text=[[f"{v:.2f}" for v in row] for row in corr.values],
+                texttemplate="%{text}",
+            )
+        )
+        fig_corr.update_layout(height=340, margin=dict(l=10, r=10, t=20, b=10))
+        st.plotly_chart(fig_corr, use_container_width=True)
+        st.caption("相关系数越接近 0 或为负数（如国债、黄金对 A 股），分散降回撤的效果越强。")
+
+    with col_crisis:
+        st.subheader("3. 历史极端股灾回放压力测试")
+        if len(crisis_df) > 0:
+            st.dataframe(crisis_df, use_container_width=True, hide_index=True, height=280)
+        else:
+            st.info("当前所选时间区间未覆盖典型历史股灾窗口，可拉长左侧回测区间查看。")
+
+    st.divider()
+    st.subheader("4. 参数鲁棒性扫描（防过拟合：红利权重 × 金债稳定器权重）")
+    if st.button("🚀 运行 2D 参数鲁棒性扫描 (30 组网格)", key="run_rob"):
+        with st.spinner("正在扫描红利(30%~70%) × 金债(0%~40%) 30 组参数..."):
+            sh_mat, dd_mat = run_robustness_grid(df_slice, cfg)
+        r_c1, r_c2 = st.columns(2)
+        with r_c1:
+            fig_r1 = go.Figure(
+                data=go.Heatmap(
+                    z=sh_mat.values, x=sh_mat.columns, y=sh_mat.index,
+                    colorscale="YlGn",
+                    text=[[f"{v:.2f}" for v in row] for row in sh_mat.values],
+                    texttemplate="%{text}",
+                )
+            )
+            fig_r1.update_layout(title="夏普比率高原图（越高越优）", height=320, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_r1, use_container_width=True)
+        with r_c2:
+            fig_r2 = go.Figure(
+                data=go.Heatmap(
+                    z=dd_mat.values, x=dd_mat.columns, y=dd_mat.index,
+                    colorscale="RdYlGn",
+                    text=[[f"{v:.1f}%" for v in row] for row in dd_mat.values],
+                    texttemplate="%{text}",
+                )
+            )
+            fig_r2.update_layout(title="最大回撤热力图（越绿越稳健）", height=320, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_r2, use_container_width=True)
+
 # ------------------------------------------------------------------------------
-# TAB 4: LIVE SIGNAL & REBALANCE CALCULATOR
+# TAB 4: LIVE SIGNAL & 6-BUCKET WHOLE-LOT REBALANCE CALCULATOR
 # ------------------------------------------------------------------------------
 with tab4:
     latest = df_all.iloc[-1]
     pe_col_name = "pe_pct_10y" if cfg.use_10y_pe else "pe_pct_5y"
     live_pe = float(latest["pe_ttm"])
-    live_pe_pct = float(latest[pe_col_name])
+    live_pe_pct = float(latest[pe_col_name]) if pd.notna(latest[pe_col_name]) else 0.50
     live_dd60 = float(latest["dd60_300"])
     live_tgt_300, live_regime = compute_target_300(cfg, live_pe_pct, live_dd60)
+
     live_tgt_div = cfg.div_target
-    if live_tgt_div + live_tgt_300 > 1.0 - cfg.cash_floor:
-        live_tgt_300 = max(0.0, 1.0 - cfg.cash_floor - live_tgt_div)
-    live_tgt_cash = max(0.0, 1.0 - live_tgt_div - live_tgt_300)
+    live_tgt_ndq = cfg.ndq_target
+    live_tgt_gold = cfg.gold_target
+    live_tgt_bond = cfg.bond_target
+
+    max_inv = max(0.0, 1.0 - cfg.cash_floor)
+    tot_req = live_tgt_div + live_tgt_300 + live_tgt_ndq + live_tgt_gold + live_tgt_bond
+    if tot_req > max_inv and tot_req > 0:
+        sc = max_inv / tot_req
+        live_tgt_div *= sc
+        live_tgt_300 *= sc
+        live_tgt_ndq *= sc
+        live_tgt_gold *= sc
+        live_tgt_bond *= sc
+    live_tgt_cash = max(0.0, 1.0 - live_tgt_div - live_tgt_300 - live_tgt_ndq - live_tgt_gold - live_tgt_bond)
 
     st.subheader(f"🧭 最新市场状态信号（数据截至 {latest['date'].strftime('%Y-%m-%d')}）")
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("沪深300 PE-TTM", f"{live_pe:.2f}", f"{'10年' if cfg.use_10y_pe else '5年'}分位 {live_pe_pct*100:.1f}%")
     s2.metric("沪深300 距60日高点回撤", f"{live_dd60*100:.2f}%", live_regime)
-    s3.metric("建议目标配比", f"红利 {live_tgt_div*100:.0f}% / 300 {live_tgt_300*100:.0f}%", f"现金垫 {live_tgt_cash*100:.0f}%")
-    est_stress = -(live_tgt_div * 25.0 + live_tgt_300 * 35.0)
-    s4.metric("极端熊市压力预估回撤", f"{est_stress:.1f}%", "按红利-25% / 300-35%测算")
+    s3.metric(
+        "当前策略股票总仓位",
+        f"{(live_tgt_div + live_tgt_300 + live_tgt_ndq)*100:.0f}%",
+        f"金债+现金 {(live_tgt_gold + live_tgt_bond + live_tgt_cash)*100:.0f}%",
+    )
+    est_stress = -(live_tgt_div * 25.0 + live_tgt_300 * 35.0 + live_tgt_ndq * 30.0 - live_tgt_bond * 3.0)
+    s4.metric("压力测试预估回撤", f"{est_stress:.1f}%", "按权益大跌25%-35%估算")
 
     st.divider()
-    st.subheader("⚖️ 实盘持仓调仓计算器（默认已填入你 11-30 的持仓快照）")
-    in1, in2, in3 = st.columns(3)
-    cur_div_mv = in1.number_input("当前红利股持仓市值 (¥)", min_value=0.0, value=680687.0, step=10000.0)
-    cur_300_mv = in2.number_input("当前沪深300 (510300) 市值 (¥)", min_value=0.0, value=0.0, step=10000.0)
-    cur_cash_mv = in3.number_input("当前现金 + 货币ETF (¥)", min_value=0.0, value=314436.38, step=10000.0)
+    st.subheader("⚖️ 实盘全资产整手调仓计算器（默认填入你 11-30 持仓）")
+    c_r1 = st.columns(3)
+    cur_div_mv = c_r1[0].number_input("当前红利核心持仓 (¥)", min_value=0.0, value=680687.0, step=10000.0)
+    cur_300_mv = c_r1[1].number_input("当前沪深300 510300 (¥)", min_value=0.0, value=0.0, step=10000.0)
+    cur_ndq_mv = c_r1[2].number_input("当前纳指100 513100 (¥)", min_value=0.0, value=0.0, step=10000.0)
 
-    tot_nav = cur_div_mv + cur_300_mv + cur_cash_mv
+    c_r2 = st.columns(3)
+    cur_gold_mv = c_r2[0].number_input("当前黄金ETF 518880 (¥)", min_value=0.0, value=0.0, step=10000.0)
+    cur_bond_mv = c_r2[1].number_input("当前国债ETF 511010 (¥)", min_value=0.0, value=0.0, step=10000.0)
+    cur_cash_mv = c_r2[2].number_input("当前现金 + 货币ETF (¥)", min_value=0.0, value=314436.38, step=10000.0)
+
+    tot_nav = cur_div_mv + cur_300_mv + cur_ndq_mv + cur_gold_mv + cur_bond_mv + cur_cash_mv
+    px_300 = float(latest["close_300"]) if "close_300" in latest and pd.notna(latest["close_300"]) else 4.18
+    px_ndq = float(latest["tr_ndq"]) if "tr_ndq" in latest and pd.notna(latest["tr_ndq"]) else 1.80
+    px_gold = float(latest["tr_gold"]) if "tr_gold" in latest and pd.notna(latest["tr_gold"]) else 6.00
+    px_bond = float(latest["tr_bond"]) if "tr_bond" in latest and pd.notna(latest["tr_bond"]) else 115.0
+
     if tot_nav > 0:
-        reb_rows = [
-            {
-                "资产大类": "红利核心组合",
-                "当前市值": f"¥{cur_div_mv:,.0f}",
-                "当前占比": f"{cur_div_mv/tot_nav*100:.1f}%",
-                "目标占比": f"{live_tgt_div*100:.1f}%",
-                "目标金额": f"¥{tot_nav*live_tgt_div:,.0f}",
-                "建议调仓金额": f"{tot_nav*live_tgt_div - cur_div_mv:+,.0f} 元",
-            },
-            {
-                "资产大类": "沪深300 ETF (510300)",
-                "当前市值": f"¥{cur_300_mv:,.0f}",
-                "当前占比": f"{cur_300_mv/tot_nav*100:.1f}%",
-                "目标占比": f"{live_tgt_300*100:.1f}%",
-                "目标金额": f"¥{tot_nav*live_tgt_300:,.0f}",
-                "建议调仓金额": f"{tot_nav*live_tgt_300 - cur_300_mv:+,.0f} 元",
-            },
-            {
-                "资产大类": "现金及货币基金储备",
-                "当前市值": f"¥{cur_cash_mv:,.0f}",
-                "当前占比": f"{cur_cash_mv/tot_nav*100:.1f}%",
-                "目标占比": f"{live_tgt_cash*100:.1f}%",
-                "目标金额": f"¥{tot_nav*live_tgt_cash:,.0f}",
-                "建议调仓金额": f"{tot_nav*live_tgt_cash - cur_cash_mv:+,.0f} 元",
-            },
+        items_reb = [
+            ("红利核心 (15只个股)", cur_div_mv, live_tgt_div, None),
+            ("沪深300 ETF (510300)", cur_300_mv, live_tgt_300, px_300),
+            ("纳指100 ETF (513100)", cur_ndq_mv, live_tgt_ndq, px_ndq),
+            ("黄金 ETF (518880)", cur_gold_mv, live_tgt_gold, px_gold),
+            ("5年期国债 ETF (511010)", cur_bond_mv, live_tgt_bond, px_bond),
+            ("现金及货币ETF (511880)", cur_cash_mv, live_tgt_cash, None),
         ]
+        reb_rows = []
+        for lbl, cmv, tw, px in items_reb:
+            tmv = tot_nav * tw
+            diff = tmv - cmv
+            if px and abs(diff) >= 500:
+                lots = int(round(diff / (px * 100.0)))
+                lot_str = f"{lots:+d} 手 (约 {lots*100:+d} 份 @ ¥{px:.2f})"
+            elif lbl.startswith("红利"):
+                lot_str = "按个股偏离明细表整手调整"
+            else:
+                lot_str = "—"
+            fee_est = max(5.0, abs(diff) * 0.00025) if (abs(diff) >= 500 and not lbl.startswith("现金")) else 0.0
+            reb_rows.append({
+                "资产大类": lbl,
+                "当前市值": f"¥{cmv:,.0f}",
+                "当前占比": f"{cmv/tot_nav*100:.1f}%",
+                "目标占比": f"{tw*100:.1f}%",
+                "目标金额": f"¥{tmv:,.0f}",
+                "调仓差额": f"{diff:+,.0f} 元",
+                "建议整手下单": lot_str,
+                "预估佣金": f"¥{fee_est:.1f}" if fee_est > 0 else "¥0",
+            })
         st.dataframe(pd.DataFrame(reb_rows), use_container_width=True, hide_index=True)
+
+# ------------------------------------------------------------------------------
+# TAB 5: FUNDAMENTAL RED-FLAG SCREENER (LIVE AKSHARE + 15-STOCK WATCHLIST)
+# ------------------------------------------------------------------------------
+with tab5:
+    st.subheader("🔍 个股联网财报排雷体检（7维模型 · 防纸面利润/低PE陷阱）")
+    st.caption("完整筛选标准与分行业排雷规则已永久记录在仓库 `docs/基本面排雷与财报分析手册.md` 中。")
+
+    f_c1, f_c2 = st.columns([2, 1])
+    query_code = f_c1.text_input("输入任意 A 股 6 位代码进行联网体检（如 603127 昭衍新药、600036 招商银行、000333 美的集团）", value="603127")
+    if f_c2.button("🌐 联网拉取最新财报体检", use_container_width=True):
+        with st.spinner(f"正在通过 AKShare 拉取 {query_code} 财务摘要并运行 7 维排雷规则..."):
+            try:
+                recent_df, check_list = fetch_stock_financial_summary(query_code)
+                st.success(f"已完成 {query_code} 最新财报体检（最新报告期：{recent_df.iloc[0, 0]}）")
+                if check_list:
+                    st.dataframe(pd.DataFrame(check_list), use_container_width=True, hide_index=True)
+                with st.expander("查看近 8 期原始财务摘要表", expanded=False):
+                    st.dataframe(recent_df, use_container_width=True, hide_index=True)
+            except Exception as exc:
+                st.error(f"拉取失败（请确认网络通畅或代码正确）: {exc}")
+
+    st.divider()
+    st.subheader("📋 当前 15 只红利核心股体检台账（截至 2026 Q3）")
+    st.dataframe(pd.DataFrame(CORE_15_WATCHLIST), use_container_width=True, hide_index=True)
+
+    with st.expander("📖 查看红利筛选红线与 7 维财报排雷标准摘要"):
+        st.markdown(
+            """
+            - **硬剔除红线（v1 原标准，已剔除 14 只）：** 银行不良率 `≥ 1.60%` 或拨备覆盖率 `< 180%`；支付率 `> 100%` 且盈利/现金流恶化；重大监管处罚/食品安全事件。
+            - **v2 新增防雷门（防昭衍新药类假低PE）：**
+              1. **盈利含金量：** `扣非净利 / 归母净利 < 60%` 直接红灯预警，严禁用表观 PE 估值。
+              2. **现金流覆盖：** 非银行股近 3 年累计 `OCF / 归母净利 ≥ 0.8`，且 `自由现金流 ≥ 现金分红`。
+              3. **分行业看核心：** 银行看不良/拨备/关注类/核心资本；水务环保看地方政府应收账款；消费家电看毛利率、合同负债及净利与 OCF 是否背离。
+            """
+        )

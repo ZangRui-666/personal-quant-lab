@@ -51,3 +51,43 @@ def test_cash_floor_respected_on_buys():
     assert res.daily["w_cash"].iloc[0] >= 0.199
     # Average cash must remain well above zero and respect floor on rebalances
     assert res.daily["w_cash"].min() >= 0.14
+
+
+def test_monthly_dca_and_analytics_modules():
+    from engine.analytics import compute_correlation_matrix, compute_crisis_replay, run_robustness_grid
+    from engine.report_export import build_standalone_html_report
+    import plotly.graph_objects as go
+
+    df = load_market_dataset(div_source="ALL_WEATHER_13Y")
+    cfg_dca = StrategyConfig(
+        div_target=0.55,
+        csi300_mode="fixed",
+        csi300_base=0.0,
+        gold_target=0.15,
+        bond_target=0.15,
+        ndq_target=0.15,
+        cash_floor=0.0,
+        monthly_contribution=10_000.0,
+        cashflow_only_rebal=True,
+    )
+    res_dca = run_backtest(df, cfg_dca)
+    assert res_dca.metrics["total_contributed"] > cfg_dca.init_capital
+    assert res_dca.metrics["end_nav"] > res_dca.metrics["total_contributed"]
+    # Cashflow-only rebalance must never emit a sell order
+    if len(res_dca.trades) > 0:
+        assert (res_dca.trades["side"] == "买入").all()
+
+    corr = compute_correlation_matrix(df)
+    assert corr.shape == (5, 5)
+
+    res_300 = run_backtest(df, PRESETS["纯沪深300 (100%买入持有)"])
+    res_div = run_backtest(df, PRESETS["纯红利低波100 (100%买入持有)"])
+    crisis = compute_crisis_replay(res_dca, res_300, res_div)
+    assert len(crisis) >= 3
+
+    sh_mat, dd_mat = run_robustness_grid(df.tail(500), cfg_dca, div_steps=[0.4, 0.5], stab_steps=[0.1, 0.2])
+    assert sh_mat.shape == (2, 2) and dd_mat.shape == (2, 2)
+
+    html_out = build_standalone_html_report(res_dca, go.Figure(), crisis, "ALL_WEATHER_13Y")
+    assert "<!DOCTYPE html>" in html_out and "历史极端股灾回放" in html_out
+

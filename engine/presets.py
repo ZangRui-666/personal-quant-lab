@@ -1,6 +1,26 @@
 from engine.backtest import StrategyConfig
 
 PRESETS: dict[str, StrategyConfig] = {
+    "去300全球精选 · 55%红利 + 15%纳指 + 15%黄金 + 15%国债": StrategyConfig(
+        name="去300全球精选 · 55%红利 + 15%纳指 + 15%黄金 + 15%国债",
+        div_target=0.55,
+        csi300_mode="fixed",
+        csi300_base=0.00,
+        gold_target=0.15,
+        bond_target=0.15,
+        ndq_target=0.15,
+        cash_floor=0.00,
+    ),
+    "去300本土极稳 · 60%红利 + 15%黄金 + 25%国债": StrategyConfig(
+        name="去300本土极稳 · 60%红利 + 15%黄金 + 25%国债",
+        div_target=0.60,
+        csi300_mode="fixed",
+        csi300_base=0.00,
+        gold_target=0.15,
+        bond_target=0.25,
+        ndq_target=0.00,
+        cash_floor=0.00,
+    ),
     "全球全天候 · 40%红利 + 15%300 + 15%纳指 + 15%黄金 + 15%国债": StrategyConfig(
         name="全球全天候 · 40%红利 + 15%300 + 15%纳指 + 15%黄金 + 15%国债",
         div_target=0.40,

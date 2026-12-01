@@ -129,13 +129,14 @@ def refresh_market_data(data_dir: str = DEFAULT_DATA_DIR) -> list[str]:
         df.to_csv(os.path.join(data_dir, f"csindex_{sym}.csv"), index=False)
         logs.append(f"csindex_{sym}: {len(df)} rows (latest {df.iloc[-1, 0]})")
 
-    for sym in ["sh510300", "sh515100", "sh512890"]:
+    for sym in ["sh510300", "sh515100", "sh512890", "sh518880", "sh511010", "sh513100"]:
         df = ak.fund_etf_hist_sina(symbol=sym)
         df.to_csv(os.path.join(data_dir, f"sina_etf_{sym}.csv"), index=False)
         logs.append(f"{sym}: {len(df)} rows (latest {df.iloc[-1, 0]})")
-        div = ak.fund_etf_dividend_sina(symbol=sym)
-        if len(div) > 0:
-            div.to_csv(os.path.join(data_dir, f"sina_etf_div_{sym}.csv"), index=False)
+        if sym in ("sh510300", "sh515100", "sh512890"):
+            div = ak.fund_etf_dividend_sina(symbol=sym)
+            if len(div) > 0:
+                div.to_csv(os.path.join(data_dir, f"sina_etf_div_{sym}.csv"), index=False)
 
     pe = ak.stock_index_pe_lg(symbol="沪深300")
     pe.to_csv(os.path.join(data_dir, "pe_lg_000300.csv"), index=False)
