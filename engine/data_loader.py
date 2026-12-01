@@ -98,6 +98,22 @@ def load_market_dataset(data_dir: str = DEFAULT_DATA_DIR, div_source: str = "H20
     )
     full["dd60_300"] = full["tr_300"] / full["tr_300"].rolling(60, min_periods=1).max() - 1.0
     full["dd120_300"] = full["tr_300"] / full["tr_300"].rolling(120, min_periods=1).max() - 1.0
+
+    # Merge optional cross-asset stabilizers (Gold 518880, Treasury 511010, Nasdaq 513100, available 2013+)
+    for sym, col in [("sh518880", "tr_gold"), ("sh511010", "tr_bond"), ("sh513100", "tr_ndq")]:
+        p_path = os.path.join(data_dir, f"sina_etf_{sym}.csv")
+        if os.path.exists(p_path):
+            edf = pd.read_csv(p_path)[["date", "close"]].rename(columns={"close": col})
+            edf["date"] = pd.to_datetime(edf["date"])
+            edf = edf.sort_values("date").drop_duplicates("date")
+            full = full.merge(edf, on="date", how="left")
+            full[col] = full[col].ffill()
+        else:
+            full[col] = float("nan")
+
+    if div_source == "ALL_WEATHER_13Y":
+        full = full.dropna(subset=["tr_gold", "tr_bond", "tr_ndq"]).reset_index(drop=True)
+
     return full
 
 

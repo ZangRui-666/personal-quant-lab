@@ -55,6 +55,7 @@ st.sidebar.title("🎛️ 策略参数工作台")
 
 # 1. Data universe & refresh
 source_map = {
+    "13.3年全天候多资产 · 红利+300+黄金+国债+纳指 (2013–2026)": "ALL_WEATHER_13Y",
     "21年全周期 · 红利低波100全收益 (H20955+H00300, 2006–2026)": "H20955_21Y",
     "22年全周期 · 中证红利全收益 (H00922+H00300, 2005–2026)": "H00922_22Y",
     "7.9年实盘ETF · 红利低波50 (512890+510300, 2019–2026)": "512890_only",
@@ -124,6 +125,12 @@ else:
     dd60_cheap, dd60_deep = -0.12, -0.18
     use_10y_pe = False
 
+st.sidebar.subheader("2.5 全天候低相关性稳定器 (2013年起有数据)")
+s_c1, s_c2 = st.sidebar.columns(2)
+gold_target = s_c1.slider("黄金ETF 518880 (%)", 0, 40, int(round(base_cfg.gold_target * 100)), 5) / 100.0
+bond_target = s_c2.slider("国债ETF 511010 (%)", 0, 50, int(round(base_cfg.bond_target * 100)), 5) / 100.0
+ndq_target = st.sidebar.slider("纳指100ETF 513100 (%)", 0, 40, int(round(base_cfg.ndq_target * 100)), 5) / 100.0
+
 st.sidebar.subheader("3. 风控与交易成本")
 cash_floor = st.sidebar.slider("现金安全垫硬底线 (%)", 0, 50, int(round(base_cfg.cash_floor * 100)), 5) / 100.0
 cash_yield = st.sidebar.slider("现金/货币ETF年化收益 (%)", 0.0, 4.0, 1.8, 0.1) / 100.0
@@ -154,6 +161,9 @@ cfg = StrategyConfig(
     fee_rate_etf=0.00025,
     fee_rate_div_sell=0.00075 if include_stamp else 0.00025,
     use_10y_pe=use_10y_pe,
+    gold_target=gold_target,
+    bond_target=bond_target,
+    ndq_target=ndq_target,
 )
 
 col_pin1, col_pin2 = st.sidebar.columns(2)
@@ -324,6 +334,30 @@ with tab1:
         ),
         secondary_y=False,
     )
+    if d_cur["w_ndq"].max() > 0.001:
+        fig_alloc.add_trace(
+            go.Scatter(
+                x=d_cur["date"], y=d_cur["w_ndq"] * 100, name="纳指100 (%)",
+                stackgroup="one", fillcolor="rgba(142, 108, 179, 0.72)", line=dict(width=0.5, color="#7A52A0"),
+            ),
+            secondary_y=False,
+        )
+    if d_cur["w_gold"].max() > 0.001:
+        fig_alloc.add_trace(
+            go.Scatter(
+                x=d_cur["date"], y=d_cur["w_gold"] * 100, name="黄金518880 (%)",
+                stackgroup="one", fillcolor="rgba(217, 167, 74, 0.75)", line=dict(width=0.5, color="#C9942A"),
+            ),
+            secondary_y=False,
+        )
+    if d_cur["w_bond"].max() > 0.001:
+        fig_alloc.add_trace(
+            go.Scatter(
+                x=d_cur["date"], y=d_cur["w_bond"] * 100, name="国债511010 (%)",
+                stackgroup="one", fillcolor="rgba(120, 175, 165, 0.72)", line=dict(width=0.5, color="#5A9A90"),
+            ),
+            secondary_y=False,
+        )
     fig_alloc.add_trace(
         go.Scatter(
             x=d_cur["date"], y=d_cur["w_cash"] * 100, name="现金及货基垫 (%)",

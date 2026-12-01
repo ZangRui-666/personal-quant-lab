@@ -26,6 +26,9 @@ class StrategyConfig:
     fee_rate_etf: float = 0.00025
     fee_rate_div_sell: float = 0.00025  # Set to 0.00075 to include A-share 0.05% stamp duty
     use_10y_pe: bool = False
+    gold_target: float = 0.0   # 华安黄金ETF 518880
+    bond_target: float = 0.0   # 5年期国债ETF 511010
+    ndq_target: float = 0.0    # 纳指100ETF 513100
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -74,36 +77,60 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
     t_div = max(0.0, min(1.0, cfg.div_target))
     t_300, init_regime = compute_target_300(cfg, init_pe, init_dd60)
 
-    # Enforce cash floor on initial deployment (unless pure 100% benchmark)
+    has_gold = "tr_gold" in data.columns and pd.notna(data.loc[0, "tr_gold"])
+    has_bond = "tr_bond" in data.columns and pd.notna(data.loc[0, "tr_bond"])
+    has_ndq = "tr_ndq" in data.columns and pd.notna(data.loc[0, "tr_ndq"])
+
+    t_gold = max(0.0, cfg.gold_target) if has_gold else 0.0
+    t_bond = max(0.0, cfg.bond_target) if has_bond else 0.0
+    t_ndq = max(0.0, cfg.ndq_target) if has_ndq else 0.0
+
+    # Enforce cash floor and <= 100% total allocation
     if cfg.csi300_mode != "buy_hold":
-        max_eq = max(0.0, 1.0 - cfg.cash_floor)
-        if t_div + t_300 > max_eq:
-            t_300 = max(0.0, max_eq - t_div)
+        max_inv = max(0.0, 1.0 - cfg.cash_floor)
+        total_req = t_div + t_300 + t_gold + t_bond + t_ndq
+        if total_req > max_inv and total_req > 0:
+            scale = max_inv / total_req
+            t_div *= scale
+            t_300 *= scale
+            t_gold *= scale
+            t_bond *= scale
+            t_ndq *= scale
     else:
         t_300 = max(0.0, min(1.0 - t_div, cfg.csi300_base))
+        t_gold = t_bond = t_ndq = 0.0
 
     vd = cfg.init_capital * t_div * (1.0 - cfg.fee_rate_etf) if t_div > 0 else 0.0
     v3 = cfg.init_capital * t_300 * (1.0 - cfg.fee_rate_etf) if t_300 > 0 else 0.0
-    vc = cfg.init_capital * (1.0 - t_div - t_300)
-    total_fees = cfg.init_capital * (t_div + t_300) * cfg.fee_rate_etf
+    vg = cfg.init_capital * t_gold * (1.0 - cfg.fee_rate_etf) if t_gold > 0 else 0.0
+    vb = cfg.init_capital * t_bond * (1.0 - cfg.fee_rate_etf) if t_bond > 0 else 0.0
+    vn = cfg.init_capital * t_ndq * (1.0 - cfg.fee_rate_etf) if t_ndq > 0 else 0.0
+    vc = cfg.init_capital * max(0.0, 1.0 - t_div - t_300 - t_gold - t_bond - t_ndq)
+    total_fees = cfg.init_capital * (t_div + t_300 + t_gold + t_bond + t_ndq) * cfg.fee_rate_etf
 
+    init_nav = vd + v3 + vg + vb + vn + vc
     trade_records = []
-    if t_div > 0:
-        trade_records.append({
-            "date": data.loc[0, "date"], "asset": "红利核心", "side": "买入",
-            "amount": cfg.init_capital * t_div, "fee": cfg.init_capital * t_div * cfg.fee_rate_etf,
-            "reason": "初始建仓", "nav_after": vd + v3 + vc, "w300_after": v3 / (vd + v3 + vc)
-        })
-    if t_300 > 0:
-        trade_records.append({
-            "date": data.loc[0, "date"], "asset": "沪深300(510300)", "side": "买入",
-            "amount": cfg.init_capital * t_300, "fee": cfg.init_capital * t_300 * cfg.fee_rate_etf,
-            "reason": f"初始建仓({init_regime})", "nav_after": vd + v3 + vc, "w300_after": v3 / (vd + v3 + vc)
-        })
+    for asset_lbl, wt, reason_txt in [
+        ("红利核心", t_div, "初始建仓"),
+        ("沪深300(510300)", t_300, f"初始建仓({init_regime})"),
+        ("黄金ETF(518880)", t_gold, "初始建仓(全天候)"),
+        ("国债ETF(511010)", t_bond, "初始建仓(全天候)"),
+        ("纳指ETF(513100)", t_ndq, "初始建仓(全天候)"),
+    ]:
+        if wt > 0:
+            trade_records.append({
+                "date": data.loc[0, "date"], "asset": asset_lbl, "side": "买入",
+                "amount": cfg.init_capital * wt, "fee": cfg.init_capital * wt * cfg.fee_rate_etf,
+                "reason": reason_txt, "nav_after": init_nav, "w300_after": v3 / init_nav,
+            })
 
+    init_trade_cnt = len(trade_records)
     navs = np.zeros(n)
     w_divs = np.zeros(n)
     w_300s = np.zeros(n)
+    w_golds = np.zeros(n)
+    w_bonds = np.zeros(n)
+    w_ndqs = np.zeros(n)
     w_cashs = np.zeros(n)
     tgt_300s = np.zeros(n)
 
@@ -114,9 +141,15 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
         if i > 0:
             vd *= data.loc[i, "tr_div"] / data.loc[i - 1, "tr_div"]
             v3 *= data.loc[i, "tr_300"] / data.loc[i - 1, "tr_300"]
+            if vg > 0 and "tr_gold" in data.columns and pd.notna(data.loc[i, "tr_gold"]) and pd.notna(data.loc[i - 1, "tr_gold"]):
+                vg *= data.loc[i, "tr_gold"] / data.loc[i - 1, "tr_gold"]
+            if vb > 0 and "tr_bond" in data.columns and pd.notna(data.loc[i, "tr_bond"]) and pd.notna(data.loc[i - 1, "tr_bond"]):
+                vb *= data.loc[i, "tr_bond"] / data.loc[i - 1, "tr_bond"]
+            if vn > 0 and "tr_ndq" in data.columns and pd.notna(data.loc[i, "tr_ndq"]) and pd.notna(data.loc[i - 1, "tr_ndq"]):
+                vn *= data.loc[i, "tr_ndq"] / data.loc[i - 1, "tr_ndq"]
             vc *= (1.0 + cash_daily_ret)
 
-        nav = vd + v3 + vc
+        nav = vd + v3 + vg + vb + vn + vc
         dt = data.loc[i, "date"]
         cur_ym = (dt.year, dt.month)
         is_month_start = (i > 0 and cur_ym != last_ym)
@@ -131,14 +164,48 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
             w_d = vd / nav
             w_3 = v3 / nav
 
-            # Decide if we check Dividend Core rebalance
+            # Rebalance stabilizers (Gold / Bond / Nasdaq) on schedule or band breach
+            can_g = cfg.gold_target > 0 and "tr_gold" in data.columns and pd.notna(data.loc[i, "tr_gold"])
+            can_b = cfg.bond_target > 0 and "tr_bond" in data.columns and pd.notna(data.loc[i, "tr_bond"])
+            can_n = cfg.ndq_target > 0 and "tr_ndq" in data.columns and pd.notna(data.loc[i, "tr_ndq"])
+
+            stab_period = (cfg.rebal_freq == "monthly" and is_month_start) or (cfg.rebal_freq == "quarterly" and is_quarter_start)
+            for can_s, s_tgt, s_val, s_lbl in [
+                (can_g, cfg.gold_target, vg, "黄金ETF(518880)"),
+                (can_b, cfg.bond_target, vb, "国债ETF(511010)"),
+                (can_n, cfg.ndq_target, vn, "纳指ETF(513100)"),
+            ]:
+                if can_s and (stab_period or abs(s_val / nav - s_tgt) >= cfg.rebal_band):
+                    diff_s = nav * s_tgt - s_val
+                    if diff_s > 0:
+                        avail_c = max(0.0, vc - nav * cfg.cash_floor)
+                        diff_s = min(diff_s, avail_c)
+                    if abs(diff_s) >= cfg.min_trade_amt:
+                        fee = abs(diff_s) * cfg.fee_rate_etf
+                        if s_lbl.startswith("黄金"):
+                            vg += diff_s - fee
+                        elif s_lbl.startswith("国债"):
+                            vb += diff_s - fee
+                        else:
+                            vn += diff_s - fee
+                        vc -= diff_s
+                        total_fees += fee
+                        turnover_sum += abs(diff_s) / nav
+                        nav = vd + v3 + vg + vb + vn + vc
+                        trade_records.append({
+                            "date": dt, "asset": s_lbl,
+                            "side": "买入" if diff_s > 0 else "卖出",
+                            "amount": abs(diff_s), "fee": fee,
+                            "reason": "全天候定期/阈值再平衡",
+                            "nav_after": nav, "w300_after": v3 / nav,
+                        })
+
             check_div = (
                 (cfg.rebal_freq == "monthly" and is_month_start)
                 or (cfg.rebal_freq == "quarterly" and is_quarter_start)
-                or (abs(w_d - t_div) >= cfg.rebal_band)
+                or (abs(w_d - cfg.div_target) >= cfg.rebal_band)
             )
 
-            # Decide if we check CSI 300 rebalance
             if cfg.csi300_mode == "dynamic":
                 hard_breach_300 = (w_3 >= cfg.csi300_max) or (w_3 <= cfg.csi300_min and tgt_300 > cfg.csi300_min)
                 check_300 = is_month_start or hard_breach_300
@@ -149,10 +216,9 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
                     or (abs(w_3 - tgt_300) >= cfg.rebal_band)
                 )
 
-            if check_div and t_div > 0:
-                if abs(w_d - t_div) >= 0.02 or is_quarter_start or (cfg.rebal_freq == "monthly" and is_month_start):
-                    diff_div = nav * t_div - vd
-                    # Respect cash floor when buying
+            if check_div and cfg.div_target > 0:
+                if abs(vd / nav - cfg.div_target) >= 0.02 or is_quarter_start or (cfg.rebal_freq == "monthly" and is_month_start):
+                    diff_div = nav * cfg.div_target - vd
                     if diff_div > 0:
                         avail_cash = max(0.0, vc - nav * cfg.cash_floor)
                         diff_div = min(diff_div, avail_cash)
@@ -163,12 +229,12 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
                         vc -= diff_div
                         total_fees += fee
                         turnover_sum += abs(diff_div) / nav
-                        nav = vd + v3 + vc
+                        nav = vd + v3 + vg + vb + vn + vc
                         trade_records.append({
                             "date": dt, "asset": "红利核心",
                             "side": "买入" if diff_div > 0 else "卖出",
                             "amount": abs(diff_div), "fee": fee,
-                            "reason": "偏离阈值再平衡" if abs(w_d - t_div) >= cfg.rebal_band else "定期再平衡",
+                            "reason": "偏离阈值再平衡" if abs(w_d - cfg.div_target) >= cfg.rebal_band else "定期再平衡",
                             "nav_after": nav, "w300_after": v3 / nav,
                         })
 
@@ -176,7 +242,7 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
                 w_3 = v3 / nav
                 min_gap = 0.025 if cfg.csi300_mode == "dynamic" else 0.01
                 if abs(w_3 - tgt_300) >= min_gap or w_3 >= cfg.csi300_max or w_3 <= cfg.csi300_min:
-                    max_300_allowed = max(0.0, nav * (1.0 - cfg.cash_floor) - vd)
+                    max_300_allowed = max(0.0, nav * (1.0 - cfg.cash_floor) - vd - vg - vb - vn)
                     desired_300 = min(nav * tgt_300, max_300_allowed)
                     diff_300 = desired_300 - v3
                     if abs(diff_300) >= cfg.min_trade_amt:
@@ -185,7 +251,7 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
                         vc -= diff_300
                         total_fees += fee
                         turnover_sum += abs(diff_300) / nav
-                        nav = vd + v3 + vc
+                        nav = vd + v3 + vg + vb + vn + vc
                         trade_records.append({
                             "date": dt, "asset": "沪深300(510300)",
                             "side": "买入" if diff_300 > 0 else "卖出",
@@ -194,10 +260,13 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
                             "nav_after": nav, "w300_after": v3 / nav,
                         })
 
-        nav = vd + v3 + vc
+        nav = vd + v3 + vg + vb + vn + vc
         navs[i] = nav
         w_divs[i] = vd / nav
         w_300s[i] = v3 / nav
+        w_golds[i] = vg / nav
+        w_bonds[i] = vb / nav
+        w_ndqs[i] = vn / nav
         w_cashs[i] = vc / nav
         tgt_300s[i] = tgt_300
 
@@ -206,6 +275,9 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
         "nav": navs,
         "w_div": w_divs,
         "w_300": w_300s,
+        "w_gold": w_golds,
+        "w_bond": w_bonds,
+        "w_ndq": w_ndqs,
         "w_cash": w_cashs,
         "tgt_300": tgt_300s,
         "pe_ttm": data["pe_ttm"],
@@ -255,7 +327,7 @@ def run_backtest(df: pd.DataFrame, cfg: StrategyConfig) -> BacktestResult:
         "win_years": int((yr > 0).sum()),
         "total_years": int(len(yr)),
         "total_fees": float(total_fees),
-        "trade_count": max(0, len(trades_df) - (2 if t_div > 0 and t_300 > 0 else 1)),
+        "trade_count": max(0, len(trades_df) - init_trade_cnt),
         "annual_turnover": float(turnover_sum / years),
         "avg_w_div": float(np.mean(w_divs)),
         "avg_w_300": float(np.mean(w_300s)),
