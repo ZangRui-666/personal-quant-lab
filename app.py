@@ -12,7 +12,12 @@ from engine.analytics import (
 )
 from engine.backtest import StrategyConfig, compute_target_300, run_backtest
 from engine.data_loader import load_market_dataset, refresh_market_data
-from engine.fundamental import CORE_15_WATCHLIST, fetch_stock_financial_summary
+from engine.fundamental import (
+    CORE_15_WATCHLIST,
+    CSI300_PLAN_A_WATCHLIST,
+    fetch_stock_financial_summary,
+    fetch_stock_valuation_percentiles,
+)
 from engine.presets import PRESETS
 from engine.report_export import build_standalone_html_report
 
@@ -677,34 +682,39 @@ with tab4:
 # TAB 5: FUNDAMENTAL RED-FLAG SCREENER (LIVE AKSHARE + 15-STOCK WATCHLIST)
 # ------------------------------------------------------------------------------
 with tab5:
-    st.subheader("🔍 个股联网财报排雷体检（7维模型 · 防纸面利润/低PE陷阱）")
-    st.caption("完整筛选标准与分行业排雷规则已永久记录在仓库 `docs/基本面排雷与财报分析手册.md` 中。")
+    st.subheader("🔍 个股联网财报排雷 + 5年估值分位体检（好公司 + 好价格双关模型）")
+    st.caption("完整选股策略、7维排雷、估值纪律与长期避坑6大铁律已永久记录在仓库 `docs/基本面排雷与财报分析手册.md`（v3）。")
 
     f_c1, f_c2 = st.columns([2, 1])
-    query_code = f_c1.text_input("输入任意 A 股 6 位代码进行联网体检（如 603127 昭衍新药、600036 招商银行、000333 美的集团）", value="603127")
-    if f_c2.button("🌐 联网拉取最新财报体检", use_container_width=True):
-        with st.spinner(f"正在通过 AKShare 拉取 {query_code} 财务摘要并运行 7 维排雷规则..."):
+    query_code = f_c1.text_input("输入任意 A 股 6 位代码进行联网体检（如 603127 昭衍新药、600309 万华化学、600900 长江电力）", value="603127")
+    if f_c2.button("🌐 联网拉取财报 + 5年估值体检", use_container_width=True):
+        with st.spinner(f"正在拉取 {query_code} 财务摘要与近5年 PE/PB 历史分位..."):
             try:
                 recent_df, check_list = fetch_stock_financial_summary(query_code)
-                st.success(f"已完成 {query_code} 最新财报体检（最新报告期：{recent_df.iloc[0, 0]}）")
-                if check_list:
-                    st.dataframe(pd.DataFrame(check_list), use_container_width=True, hide_index=True)
+                val_checks = fetch_stock_valuation_percentiles(query_code)
+                all_checks = check_list + val_checks
+                st.success(f"已完成 {query_code} 双关体检（最新财报期：{recent_df.iloc[0, 0]}）")
+                if all_checks:
+                    st.dataframe(pd.DataFrame(all_checks), use_container_width=True, hide_index=True)
                 with st.expander("查看近 8 期原始财务摘要表", expanded=False):
                     st.dataframe(recent_df, use_container_width=True, hide_index=True)
             except Exception as exc:
                 st.error(f"拉取失败（请确认网络通畅或代码正确）: {exc}")
 
     st.divider()
-    st.subheader("📋 当前 15 只红利核心股体检台账（截至 2026 Q3）")
+    st.subheader("🚀 沪深300 互补精选台账（方案 A · 8 只实盘池 + 2 只高估观察池）")
+    st.caption("与现有红利股零行业重合，先过 7 维财报排雷，再过近 5 年 PE/PB 分位；高估标的不追高，低估标的按 3 笔分批且单股上限 ≤ 总资产 3%。")
+    st.dataframe(pd.DataFrame(CSI300_PLAN_A_WATCHLIST), use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("📋 红利核心股体检台账（15 → 13 核心 · 截至 2026 Q3）")
     st.dataframe(pd.DataFrame(CORE_15_WATCHLIST), use_container_width=True, hide_index=True)
 
-    with st.expander("📖 查看红利筛选红线与 7 维财报排雷标准摘要"):
+    with st.expander("📖 查看 v3 双轨选股、估值纪律与长期避坑 6 大铁律摘要"):
         st.markdown(
             """
-            - **硬剔除红线（v1 原标准，已剔除 14 只）：** 银行不良率 `≥ 1.60%` 或拨备覆盖率 `< 180%`；支付率 `> 100%` 且盈利/现金流恶化；重大监管处罚/食品安全事件。
-            - **v2 新增防雷门（防昭衍新药类假低PE）：**
-              1. **盈利含金量：** `扣非净利 / 归母净利 < 60%` 直接红灯预警，严禁用表观 PE 估值。
-              2. **现金流覆盖：** 非银行股近 3 年累计 `OCF / 归母净利 ≥ 0.8`，且 `自由现金流 ≥ 现金分红`。
-              3. **分行业看核心：** 银行看不良/拨备/关注类/核心资本；水务环保看地方政府应收账款；消费家电看毛利率、合同负债及净利与 OCF 是否背离。
+            - **好公司红线（7维财报排雷）：** `扣非净利占比 ≥ 80%`（`< 60%` 严禁用表观 PE）；非银行股 `净现比 ≥ 0.8x` 且 `自由现金流 ≥ 分红`；银行股 `不良率 < 1.60%` 且 `拨备 ≥ 180%`。
+            - **好价格纪律（4把估值尺子）：** 查近 5 年 **PE-TTM 分位** 与 **PB 分位**（防周期股低 PE 陷阱）；`PE 与 PB 同 > 70% 分位` 一律放观察池不追高；绿灯深跌股用 **3 笔建仓法** + **单股仓位 ≤ 3%** 防接飞刀。
+            - **长期避坑 6 大铁律：** ① 累计分红+回购 > 累计股权融资且大股东质押率 ≤ 30%；② 只买行业 CR1/CR2 绝对龙头防夕阳价值陷阱；③ 避开存贷双高、商誉/净资产 > 25%、在建工程万年不转固；④ 看 3–5 年累计自由现金流防永动机苦生意；⑤ 单一大客户/政策依赖严控小仓位；⑥ 左侧只买底仓，右侧看季报毛利/扣非企稳再加仓。
             """
         )

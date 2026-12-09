@@ -91,3 +91,23 @@ def test_monthly_dca_and_analytics_modules():
     html_out = build_standalone_html_report(res_dca, go.Figure(), crisis, "ALL_WEATHER_13Y")
     assert "<!DOCTYPE html>" in html_out and "历史极端股灾回放" in html_out
 
+
+def test_fundamental_watchlists_and_valuation_classifier():
+    from engine.fundamental import (
+        CORE_15_WATCHLIST,
+        CSI300_PLAN_A_WATCHLIST,
+        classify_valuation_percentile,
+    )
+
+    assert len(CORE_15_WATCHLIST) == 15
+    assert len(CSI300_PLAN_A_WATCHLIST) == 10
+    div_codes = {row["代码"] for row in CORE_15_WATCHLIST}
+    csi_codes = {row["代码"] for row in CSI300_PLAN_A_WATCHLIST}
+    # Plan A CSI 300 pool must have zero stock overlap with the dividend core pool
+    assert div_codes.isdisjoint(csi_codes)
+
+    assert classify_valuation_percentile(10.0)[0] == "🟢 偏低"
+    assert classify_valuation_percentile(50.0)[0] == "🟡 合理"
+    assert classify_valuation_percentile(80.0)[0] == "🔴 偏高"
+
+
