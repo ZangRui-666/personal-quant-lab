@@ -105,6 +105,10 @@ def test_fundamental_watchlists_and_valuation_classifier():
     csi_codes = {row["代码"] for row in CSI300_PLAN_A_WATCHLIST}
     # Plan A CSI 300 pool must have zero stock overlap with the dividend core pool
     assert div_codes.isdisjoint(csi_codes)
+    # All 6 active core Plan A stocks must be pure Main Board (no 300/301/688)
+    core_plan_a = [row for row in CSI300_PLAN_A_WATCHLIST if "核心#" in row["档位"]]
+    assert len(core_plan_a) == 6
+    assert all(not row["代码"].startswith(("300", "301", "688")) for row in core_plan_a)
 
     assert classify_valuation_percentile(10.0)[0] == "🟢 偏低"
     assert classify_valuation_percentile(50.0)[0] == "🟡 合理"
