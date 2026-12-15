@@ -111,7 +111,38 @@ def verify_low_pe_traps() -> None:
         print(pd.DataFrame(rows).to_string(index=False))
 
 
+def verify_dividend_drawdown_buy() -> None:
+    print("\n=== 4. 15Y Drawdown Buying Win Rates: Dividend Low-Vol 100 vs CSI 300 ===")
+    df = load_market_dataset(div_source="H20955_21Y")
+    df = df[df["date"] >= "2011-01-01"].reset_index(drop=True)
+    for name, col in [("红利低波100全收益", "tr_div"), ("沪深300全收益", "tr_300")]:
+        s = df[col]
+        hi250 = s.rolling(250, min_periods=60).max()
+        dd250 = s / hi250 - 1
+        fwd1y = s.shift(-250) / s - 1
+        fwd3y = s.shift(-750) / s - 1
+        print(f"  [{name}] 最新距250日高点: {dd250.iloc[-1]*100:.1f}%")
+        for th in [-0.08, -0.10, -0.12, -0.15, -0.20]:
+            idxs, last_i = [], -999
+            for i in range(len(df)):
+                if dd250.iloc[i] <= th and i - last_i >= 60:
+                    idxs.append(i)
+                    last_i = i
+            f1, f3 = fwd1y.iloc[idxs].dropna(), fwd3y.iloc[idxs].dropna()
+            if len(f1) > 0:
+                w1, med1, min1 = (f1 > 0).mean() * 100, f1.median() * 100, f1.min() * 100
+                w3 = (f3 > 0).mean() * 100 if len(f3) > 0 else float("nan")
+                med3 = f3.median() * 100 if len(f3) > 0 else float("nan")
+                min3 = f3.min() * 100 if len(f3) > 0 else float("nan")
+                print(
+                    f"    dd250<={th*100:3.0f}% (n={len(idxs):2d}): "
+                    f"1Y win={w1:5.1f}% med={med1:+5.1f}% min={min1:+6.1f}% | "
+                    f"3Y win={w3:5.1f}% med={med3:+5.1f}% min={min3:+6.1f}%"
+                )
+
+
 if __name__ == "__main__":
     verify_dip_buy_strategy()
     verify_szse_pe_and_bond_seesaw()
     verify_low_pe_traps()
+    verify_dividend_drawdown_buy()
