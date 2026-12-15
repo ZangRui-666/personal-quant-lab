@@ -141,8 +141,45 @@ def verify_dividend_drawdown_buy() -> None:
                 )
 
 
+def verify_csi300_pe_timing() -> None:
+    print("\n=== 5. 16Y CSI 300 Buying Timing: Drawdown vs PE-TTM vs Dual-Filter ===")
+    df = load_market_dataset(div_source="H20955_21Y")
+    df = df[df["date"] >= "2010-01-01"].reset_index(drop=True)
+    s, pe, pe_p = df["tr_300"], df["pe_ttm"], df["pe_pct_5y"]
+    dd250 = s / s.rolling(250, min_periods=60).max() - 1
+    fwd1y, fwd3y = s.shift(-250) / s - 1, s.shift(-750) / s - 1
+    conds = [
+        ("dd250 <= -15% (only)", dd250 <= -0.15),
+        ("PE-TTM <= 11.5", pe <= 11.5),
+        ("PE-TTM <= 11.0", pe <= 11.0),
+        ("PE-TTM <= 10.5", pe <= 10.5),
+        ("dd250 <= -15% & PE <= 11.5", (dd250 <= -0.15) & (pe <= 11.5)),
+        ("dd250 <= -20% & PE <= 11.0", (dd250 <= -0.20) & (pe <= 11.0)),
+        ("PE-TTM >= 13.0 (high warning)", pe >= 13.0),
+        ("5Y PE pct >= 70% (high warning)", pe_p >= 0.70),
+    ]
+    for label, cond in conds:
+        idxs, last_i = [], -999
+        for i in range(len(df)):
+            if bool(cond.iloc[i]) and i - last_i >= 60:
+                idxs.append(i)
+                last_i = i
+        f1, f3 = fwd1y.iloc[idxs].dropna(), fwd3y.iloc[idxs].dropna()
+        if len(f1) > 0:
+            w1, med1, min1 = (f1 > 0).mean() * 100, f1.median() * 100, f1.min() * 100
+            w3 = (f3 > 0).mean() * 100 if len(f3) > 0 else float("nan")
+            med3 = f3.median() * 100 if len(f3) > 0 else float("nan")
+            min3 = f3.min() * 100 if len(f3) > 0 else float("nan")
+            print(
+                f"  {label:32s} (n={len(idxs):2d}): "
+                f"1Y win={w1:5.1f}% med={med1:+5.1f}% min={min1:+6.1f}% | "
+                f"3Y win={w3:5.1f}% med={med3:+5.1f}% min={min3:+6.1f}%"
+            )
+
+
 if __name__ == "__main__":
     verify_dip_buy_strategy()
     verify_szse_pe_and_bond_seesaw()
     verify_low_pe_traps()
     verify_dividend_drawdown_buy()
+    verify_csi300_pe_timing()
