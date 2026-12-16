@@ -177,9 +177,47 @@ def verify_csi300_pe_timing() -> None:
             )
 
 
+def verify_dividend_40d_spread() -> None:
+    print("\n=== 6. 21Y Dividend 40-Day Spread Overheat Exit (IS + OOS) ===")
+    df = load_market_dataset(div_source="H00922_22Y")
+    df["spread40"] = df["tr_div"].pct_change(40) - df["tr_300"].pct_change(40)
+    for label, start, end in [
+        ("2014-2026 (IS)", "2014-01-01", "2026-12-31"),
+        ("2006-2013 (OOS)", "2006-01-01", "2013-12-31"),
+        ("2006-2026 (21Y)", "2006-01-01", "2026-12-31"),
+    ]:
+        sub = df[(df["date"] >= start) & (df["date"] <= end)].dropna(subset=["spread40"]).reset_index(drop=True)
+        yrs = (sub["date"].iloc[-1] - sub["date"].iloc[0]).days / 365.25
+        bh = sub["tr_div"] / sub["tr_div"].iloc[0]
+        bh_cagr = (bh.iloc[-1] ** (1 / yrs) - 1) * 100
+        bh_dd = (bh / bh.cummax() - 1).min() * 100
+        print(f"  [{label}] Buy&Hold H00922: CAGR={bh_cagr:+.2f}%, MaxDD={bh_dd:.1f}%")
+        for buy_th, sell_th in [(0.0, 0.08), (-0.01, 0.08), (0.0, 0.10)]:
+            in_pos, nav, max_n, max_dd, trades, cash_days = True, 1.0, 1.0, 0.0, 0, 0
+            for i in range(1, len(sub)):
+                sp = sub["spread40"].iloc[i - 1]
+                if in_pos and sp >= sell_th:
+                    in_pos, nav, trades = False, nav * (1 - 0.0005), trades + 1
+                elif not in_pos and sp <= buy_th:
+                    in_pos, nav, trades = True, nav * (1 - 0.0005), trades + 1
+                if in_pos:
+                    nav *= sub["tr_div"].iloc[i] / sub["tr_div"].iloc[i - 1]
+                else:
+                    nav *= 1 + 0.018 / 252
+                    cash_days += 1
+                max_n = max(max_n, nav)
+                max_dd = min(max_dd, nav / max_n - 1)
+            cagr = (nav ** (1 / yrs) - 1) * 100
+            print(
+                f"    ({buy_th*100:+.0f}%, {sell_th*100:+.0f}%): CAGR={cagr:+.2f}% "
+                f"(excess {cagr-bh_cagr:+.2f}%), MaxDD={max_dd*100:.1f}%, trades={trades}, cash={cash_days/len(sub)*100:.0f}%"
+            )
+
+
 if __name__ == "__main__":
     verify_dip_buy_strategy()
     verify_szse_pe_and_bond_seesaw()
     verify_low_pe_traps()
     verify_dividend_drawdown_buy()
     verify_csi300_pe_timing()
+    verify_dividend_40d_spread()
